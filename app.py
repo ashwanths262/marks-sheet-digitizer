@@ -15,7 +15,7 @@ from rapidocr import RapidOCR
 
 st.set_page_config(page_title="Lab & Quiz Marks Sheet Digitizer", layout="wide")
 st.title("Lab & Quiz Marks Sheet Digitizer")
-st.caption("Digitize marks sheets locally with offline OCR or via Gemini Vision, validate rows, and export CSV.")
+st.caption("Digitize marks sheets locally with fast offline OCR or via Gemini Vision, validate rows, and export CSV.")
 
 # --- Sidebar Settings ---
 st.sidebar.header("Engine & Privacy Settings")
@@ -27,15 +27,16 @@ engine_mode = st.sidebar.radio(
     ],
 )
 
+is_offline = engine_mode.startswith("Local Offline OCR")
 redact_names_for_cloud = False
 api_key = ""
 client = None
 
-if engine_mode == "Cloud Gemini Vision (Higher Accuracy)":
+if not is_offline:
     redact_names_for_cloud = st.sidebar.checkbox(
-        "Mask right/name zone before cloud upload",
+        "Mask middle name column before cloud upload",
         value=False,
-        help="Blurs the middle name column before sending to Gemini if you want extra privacy.",
+        help="Blanks out the middle name region on uploaded pages before sending to Gemini.",
     )
     api_key = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", ""))
     if not api_key:
@@ -64,8 +65,8 @@ def get_offline_ocr_engine() -> RapidOCR:
     return RapidOCR()
 
 
-def image_to_jpeg_bytes(img: Image.Image, mask_name_column: bool = False) -> bytes:
-    """Convert PIL Image to RGB, optionally mask middle column, and resize up to 2200px."""
+def image_to_jpeg_bytes(img: Image.Image, mask_name_column: bool = False, max_dim: int = 2200) -> bytes:
+    """Convert PIL Image to RGB, optionally mask middle column, and resize within max_dim."""
     work_img = img.copy()
     if work_img.mode != "RGB":
         work_img = work_img.convert("RGB")
@@ -73,13 +74,19 @@ def image_to_jpeg_bytes(img: Image.Image, mask_name_column: bool = False) -> byt
         w, h = work_img.size
         draw = ImageDraw.Draw(work_img)
         draw.rectangle([int(w * 0.25), 0, int(w * 0.72), h], fill=(255, 255, 255))
-    work_img.thumbnail((2200, 2200))
+    work_img.thumbnail((max_dim, max_dim))
     buf = io.BytesIO()
-    work_img.save(buf, format="JPEG", quality=90)
+    quality = 85 if max_dim <= 1400 else 90
+    work_img.save(buf, format="JPEG", quality=quality)
     return buf.getvalue()
 
 
-def prepare_upload_items(uploaded_files, mask_name_column: bool = False) -> list[tuple[str, bytes]]:
+def prepare_upload_items(
+    uploaded_files,
+    mask_name_column: bool = False,
+    max_dim: int = 2200,
+    pdf_scale: float = 2.0,
+) -> list[tuple[str, bytes]]:
     """Convert uploaded images and multi-page PDFs into (label, jpeg_bytes) pairs."""
     prepared = []
     for f in uploaded_files:
@@ -88,12 +95,16 @@ def prepare_upload_items(uploaded_files, mask_name_column: bool = False) -> list
             pdf = pdfium.PdfDocument(raw_bytes)
             for page_idx in range(len(pdf)):
                 page = pdf[page_idx]
-                pil_img = page.render(scale=2.0).to_pil()
+                pil_img = page.render(scale=pdf_scale).to_pil()
                 label = f"{f.name} (p.{page_idx + 1})"
-                prepared.append((label, image_to_jpeg_bytes(pil_img, mask_name_column=mask_name_column)))
+                prepared.append(
+                    (label, image_to_jpeg_bytes(pil_img, mask_name_column=mask_name_column, max_dim=max_dim))
+                )
         else:
             pil_img = Image.open(io.BytesIO(raw_bytes))
-            prepared.append((f.name, image_to_jpeg_bytes(pil_img, mask_name_column=mask_name_column)))
+            prepared.append(
+                (f.name, image_to_jpeg_bytes(pil_img, mask_name_column=mask_name_column, max_dim=max_dim))
+            )
     return prepared
 
 
@@ -140,7 +151,6 @@ def extract_offline_ocr(source_label: str, img_bytes: bytes) -> list[dict]:
         marks_val = parts[-1].strip()
         name_val = " ".join(parts[1:-1]).strip() if len(parts) > 2 else ""
 
-        # Skip obvious table headers
         if roll_val.lower() in {"s.no", "sno", "roll", "roll_no", "roll no", "id"} and marks_val.lower() in {
             "marks",
             "mark",
@@ -270,8 +280,12 @@ uploaded_files = st.file_uploader(
 )
 
 if uploaded_files:
-    current_config_key = f"{engine_mode}_{redact_names_for_cloud}_" + "|".join(
-        f"{f.name}_{f.size}" for f in uploaded_files
+    target_max_dim = 1280 if is_offline else 2200
+    pdf_scale = 1.35 if is_offline else 2.0
+
+    current_config_key = (
+        f"{engine_mode}_{redact_names_for_cloud}_{target_max_dim}_{pdf_scale}_"
+        + "|".join(f"{f.name}_{f.size}" for f in uploaded_files)
     )
     if st.session_state.get("last_config_key") != current_config_key:
         st.session_state["last_config_key"] = current_config_key
@@ -280,7 +294,10 @@ if uploaded_files:
 
     if "prepared_pages" not in st.session_state:
         st.session_state["prepared_pages"] = prepare_upload_items(
-            uploaded_files, mask_name_column=redact_names_for_cloud
+            uploaded_files,
+            mask_name_column=redact_names_for_cloud,
+            max_dim=target_max_dim,
+            pdf_scale=pdf_scale,
         )
 
     prepared_pages = st.session_state["prepared_pages"]
@@ -296,7 +313,7 @@ if uploaded_files:
                 all_rows = []
                 errors = []
 
-                if engine_mode.startswith("Local Offline OCR"):
+                if is_offline:
                     for label, fbytes in prepared_pages:
                         try:
                             all_rows.extend(extract_offline_ocr(label, fbytes))
@@ -325,31 +342,4 @@ if uploaded_files:
 
             st.subheader("Verify & Edit Extracted Data")
             edited_full_df = st.data_editor(
-                base_df,
-                num_rows="dynamic",
-                use_container_width=True,
-                column_order=OUTPUT_COLUMNS,
-                key="marks_editor",
-            )
-
-            row_warnings = check_errors(edited_full_df, min_marks, max_marks)
-
-            c1, c2 = st.columns(2)
-            c1.metric("Total Rows Extracted", len(edited_full_df))
-            c2.metric("Validation Flags", len(row_warnings))
-
-            if row_warnings:
-                with st.expander("Validation Warnings (Live)", expanded=True):
-                    for w in row_warnings:
-                        st.write(f"- {w}")
-
-            export_df = edited_full_df[OUTPUT_COLUMNS].copy()
-            csv_data = export_df.to_csv(index=False).encode("utf-8")
-
-            st.download_button(
-                label="Download Final CSV",
-                data=csv_data,
-                file_name="digitized_marks.csv",
-                mime="text/csv",
-                type="primary",
-            )
+                base_df

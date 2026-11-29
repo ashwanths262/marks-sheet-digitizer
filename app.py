@@ -342,4 +342,31 @@ if uploaded_files:
 
             st.subheader("Verify & Edit Extracted Data")
             edited_full_df = st.data_editor(
-                base_df
+                base_df,
+                num_rows="dynamic",
+                use_container_width=True,
+                column_order=OUTPUT_COLUMNS,
+                key="marks_editor",
+            )
+
+            row_warnings = check_errors(edited_full_df, min_marks, max_marks)
+
+            c1, c2 = st.columns(2)
+            c1.metric("Total Rows Extracted", len(edited_full_df))
+            c2.metric("Validation Flags", len(row_warnings))
+
+            if row_warnings:
+                with st.expander("Validation Warnings (Live)", expanded=True):
+                    for w in row_warnings:
+                        st.write(f"- {w}")
+
+            export_df = edited_full_df[OUTPUT_COLUMNS].copy()
+            csv_data = export_df.to_csv(index=False).encode("utf-8")
+
+            st.download_button(
+                label="Download Final CSV",
+                data=csv_data,
+                file_name="digitized_marks.csv",
+                mime="text/csv",
+                type="primary",
+            )

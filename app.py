@@ -35,6 +35,17 @@ DRAFTS_DIR = Path(".marks_drafts")
 DRAFTS_DIR.mkdir(exist_ok=True)
 
 
+def get_secret_or_env(key: str, default: str = "") -> str:
+    env_val = os.environ.get(key, "")
+    if env_val:
+        return env_val
+    try:
+        secret_val = st.secrets.get(key, default)
+        return str(secret_val) if secret_val is not None else default
+    except Exception:
+        return default
+
+
 def inject_animated_background() -> None:
     """Inject a clean gradient backdrop and a subtle animated background graphic behind the app."""
     st.markdown(
@@ -484,6 +495,21 @@ def normalize_editor_df(df: pd.DataFrame) -> pd.DataFrame:
     return work[INTERNAL_COLUMNS]
 
 
+def backfill_missing_names_from_roster(df: pd.DataFrame, roster_name_map: dict[str, str]) -> tuple[pd.DataFrame, int]:
+    work = normalize_editor_df(df)
+    if not roster_name_map:
+        return work, 0
+
+    filled_count = 0
+    for idx in range(len(work)):
+        r_val = work.loc[idx, "roll_no"]
+        n_val = work.loc[idx, "name"]
+        if not n_val and r_val in roster_name_map:
+            work.loc[idx, "name"] = roster_name_map[r_val]
+            filled_count += 1
+    return work, filled_count
+
+
 def check_errors(
     df: pd.DataFrame,
     min_val: float,
@@ -659,7 +685,7 @@ else:
             step=5,
         )
 
-    api_key = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", ""))
+    api_key = get_secret_or_env("GEMINI_API_KEY", "")
     if not api_key:
         api_key = st.sidebar.text_input("Enter Gemini API Key", type="password")
 
@@ -688,9 +714,10 @@ show_previews = st.sidebar.checkbox(
 st.sidebar.header("Validation Settings")
 max_marks = st.sidebar.number_input("Maximum Marks", min_value=1, max_value=1000, value=100)
 min_marks = st.sidebar.number_input("Minimum Marks", min_value=0, max_value=100, value=0)
-roster_file = st.sidebar.file_uploader("Optional Master Roster CSV (roll_no)", type=["csv"])
+roster_file = st.sidebar.file_uploader("Optional Master Roster CSV (roll_no, optional name)", type=["csv"])
 
 roster_rolls: set[str] = set()
+roster_name_map: dict[str, str] = {}
 if roster_file is not None:
     try:
         roster_df = pd.read_csv(roster_file)
@@ -698,12 +725,20 @@ if roster_file is not None:
             (c for c in roster_df.columns if c.strip().lower() in {"roll_no", "roll", "reg_no", "id"}),
             None,
         )
+        name_col = next(
+            (c for c in roster_df.columns if c.strip().lower() in {"name", "student_name", "student name"}),
+            None,
+        )
         if roll_col:
-            roster_rolls = {
-                str(v).strip()
-                for v in roster_df[roll_col].dropna().tolist()
-                if str(v).strip()
-            }
+            for _, r_row in roster_df.iterrows():
+                r_key = str(r_row[roll_col]).strip() if pd.notna(r_row[roll_col]) else ""
+                if not r_key:
+                    continue
+                roster_rolls.add(r_key)
+                if name_col and pd.notna(r_row[name_col]):
+                    n_val = str(r_row[name_col]).strip()
+                    if n_val and r_key not in roster_name_map:
+                        roster_name_map[r_key] = n_val
             st.sidebar.success(f"Loaded {len(roster_rolls)} roster roll numbers.")
         else:
             st.sidebar.warning("No 'roll_no' column found in roster CSV.")
@@ -823,9 +858,12 @@ if uploaded_files:
 
                 if all_rows:
                     raw_df = pd.DataFrame(all_rows)[INTERNAL_COLUMNS]
+                    working_df, auto_filled = backfill_missing_names_from_roster(raw_df, roster_name_map)
                     st.session_state["raw_extracted_df"] = raw_df.copy()
-                    st.session_state["extracted_df"] = raw_df.copy()
-                    save_local_draft(raw_df)
+                    st.session_state["extracted_df"] = working_df.copy()
+                    save_local_draft(working_df)
+                    if auto_filled > 0:
+                        st.info(f"Auto-filled {auto_filled} missing student name(s) from the Master Roster CSV.")
 
 if "extracted_df" in st.session_state and not st.session_state["extracted_df"].empty:
     st.subheader("Verify & Edit Extracted Data")
@@ -834,9 +872,13 @@ if "extracted_df" in st.session_state and not st.session_state["extracted_df"].e
     with col_reset:
         if st.button("Reset Manual Edits"):
             if "raw_extracted_df" in st.session_state:
-                st.session_state["extracted_df"] = st.session_state["raw_extracted_df"].copy()
+                restored_df, _ = backfill_missing_names_from_roster(
+                    st.session_state["raw_extracted_df"].copy(),
+                    roster_name_map,
+                )
+                st.session_state["extracted_df"] = restored_df
                 st.session_state.pop("marks_editor", None)
-                save_local_draft(st.session_state["extracted_df"])
+                save_local_draft(restored_df)
                 st.rerun()
     with col_clear:
         if st.button("Clear Saved Draft"):

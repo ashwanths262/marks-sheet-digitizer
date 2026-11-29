@@ -3,3 +3,5 @@ google-genai
 pandas
 pillow
 pypdfium2
+rapidocr
+onnxruntime

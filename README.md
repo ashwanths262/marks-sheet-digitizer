@@ -14,8 +14,8 @@ The **Lab & Quiz Marks Sheet Digitizer** is a Streamlit web application that dig
 ---
 
 ## Key Features
-- **Batch Image & PDF Processing:** Supports `JPG`, `JPEG`, `PNG`, and multi-page `PDF` files with configurable per-PDF page caps and toggleable UI previews.
-- **Live Validation & Roster Matching:** Flags missing roll numbers or names, duplicate roll numbers, suspicious text/formats, absent markers (`AB`, `ABSENT`, `NA`, `-`), non-numeric marks, out-of-range scores, and mismatches against an optional master roster CSV.
+- **Batch Image & PDF Processing:** Supports `JPG`, `JPEG`, `PNG`, and multi-page `PDF` files with configurable per-PDF page caps, manual rotation, auto-deskewing, and toggleable UI previews.
+- **Live Validation & Roster Matching:** Flags missing roll numbers or names, duplicate roll numbers, suspicious text/formats, absent markers (`AB`, `ABSENT`, `NA`, `-`), non-numeric marks, out-of-range scores, and mismatches against an optional master roster CSV (plus auto-fills missing names when a `name` column is present in the roster).
 - **Per-Session Draft Recovery:** Saves session drafts under `.marks_drafts/` so accidental refreshes can recover working rows without colliding across sessions.
 - **Interactive Editor & Export:** Edit rows inline in `st.data_editor` and download `digitized_marks.csv` or `digitized_marks.xlsx`.
 

@@ -1,164 +1,81 @@
-import hashlib
 import io
 import json
-import os
 import re
 import time
-import uuid
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from typing import Iterator
 
 import numpy as np
-import pandas as pd
 import pypdfium2 as pdfium
-import streamlit as st
 from google import genai
 from google.genai import types
 from PIL import Image, ImageDraw, ImageEnhance, ImageOps
-from rapidocr import RapidOCR
 
-st.set_page_config(page_title="Lab & Quiz Marks Sheet Digitizer", layout="wide")
-st.title("Lab & Quiz Marks Sheet Digitizer")
-st.caption("Digitize marks sheets locally with offline OCR or via Gemini Vision, validate rows, and export CSV/Excel.")
+try:
+    from rapidocr import RapidOCR  # type: ignore
 
-DRAFTS_DIR = Path(".marks_drafts")
-DRAFTS_DIR.mkdir(exist_ok=True)
-
-if "session_draft_id" not in st.session_state:
-    st.session_state["session_draft_id"] = uuid.uuid4().hex[:10]
-
-DRAFT_PATH = DRAFTS_DIR / f"draft_{st.session_state['session_draft_id']}.json"
-
-# --- Sidebar Settings ---
-st.sidebar.header("Engine & Privacy Settings")
-engine_mode = st.sidebar.radio(
-    "Extraction Engine",
-    options=[
-        "Local Offline OCR (Private / No API Key)",
-        "Cloud Gemini Vision (Higher Accuracy)",
-    ],
-)
-
-is_offline = engine_mode.startswith("Local Offline OCR")
-redact_names_for_cloud = False
-mask_start_pct = 25
-mask_end_pct = 72
-enhance_offline_img = True
-api_key = ""
-client = None
-
-if is_offline:
-    enhance_offline_img = st.sidebar.checkbox(
-        "Boost contrast & grayscale for offline OCR",
-        value=True,
-        help="Improves text contrast on scanned/photographed sheets before CPU OCR.",
-    )
-else:
-    redact_names_for_cloud = st.sidebar.checkbox(
-        "Mask column region before cloud upload",
-        value=False,
-        help="Blanks out a horizontal slice of the image before sending to Gemini.",
-    )
-    if redact_names_for_cloud:
-        mask_start_pct = st.sidebar.slider("Mask Start (% width)", min_value=0, max_value=90, value=25, step=5)
-        mask_end_pct = st.sidebar.slider(
-            "Mask End (% width)",
-            min_value=min(100, mask_start_pct + 5),
-            max_value=100,
-            value=max(min(100, mask_start_pct + 5), 72),
-            step=5,
-        )
-
-    api_key = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", ""))
-    if not api_key:
-        api_key = st.sidebar.text_input("Enter Gemini API Key", type="password")
-
-    if not api_key:
-        st.warning("Please provide your GEMINI_API_KEY or switch to 'Local Offline OCR' for offline/private use.")
-        st.stop()
-
-    client = genai.Client(api_key=api_key)
-
-st.sidebar.header("Multi-Page & Memory Limits")
-max_pdf_pages = st.sidebar.number_input(
-    "Max Pages per PDF",
-    min_value=1,
-    max_value=100,
-    value=15,
-    help="Caps rendered PDF pages to prevent high RAM usage on large scanned PDFs.",
-)
-show_previews = st.sidebar.checkbox(
-    "Render page previews in UI",
-    value=False,
-    help="Keep off for large multi-page batches to save browser and server memory.",
-)
-
-st.sidebar.header("Validation Settings")
-max_marks = st.sidebar.number_input("Maximum Marks", min_value=1, max_value=1000, value=100)
-min_marks = st.sidebar.number_input("Minimum Marks", min_value=0, max_value=100, value=0)
-roster_file = st.sidebar.file_uploader("Optional Master Roster CSV (roll_no)", type=["csv"])
-
-roster_rolls: set[str] = set()
-if roster_file is not None:
-    try:
-        roster_df = pd.read_csv(roster_file)
-        roll_col = next(
-            (c for c in roster_df.columns if c.strip().lower() in {"roll_no", "roll", "reg_no", "id"}),
-            None,
-        )
-        if roll_col:
-            roster_rolls = {
-                str(v).strip()
-                for v in roster_df[roll_col].dropna().tolist()
-                if str(v).strip()
-            }
-            st.sidebar.success(f"Loaded {len(roster_rolls)} roster roll numbers.")
-        else:
-            st.sidebar.warning("No 'roll_no' column found in roster CSV.")
-    except Exception as exc:
-        st.sidebar.error(f"Could not read roster CSV: {exc}")
+    HAS_OFFLINE_OCR = True
+except ImportError:
+    RapidOCR = None  # type: ignore
+    HAS_OFFLINE_OCR = False
 
 PRIMARY_MODEL = "gemini-3.8-flash"
 FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
-OUTPUT_COLUMNS = ["roll_no", "name", "marks"]
-INTERNAL_COLUMNS = ["source_file", "roll_no", "name", "marks"]
+
+def is_offline_ocr_available() -> bool:
+    """Return True if local RapidOCR runtime is installed."""
+    return HAS_OFFLINE_OCR
 
 
-@st.cache_resource
-def get_offline_ocr_engine() -> RapidOCR:
-    """Load local ONNX-based RapidOCR engine once per server session."""
+def create_offline_ocr_engine():
+    """Initialize RapidOCR if available, else raise a clear error."""
+    if not HAS_OFFLINE_OCR or RapidOCR is None:
+        raise RuntimeError(
+            "Offline OCR packages ('rapidocr' and 'onnxruntime') are not installed. "
+            "Install them or use Cloud Gemini Vision."
+        )
     return RapidOCR()
 
 
-def save_local_draft(df: pd.DataFrame) -> None:
-    """Persist working table rows to this session's JSON checkpoint file."""
-    try:
-        payload = df[INTERNAL_COLUMNS].to_dict(orient="records")
-        DRAFT_PATH.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
+def estimate_skew_angle(img: Image.Image) -> float:
+    """Estimate small tilt angle (-15 to +15 deg) using dark pixel spread."""
+    gray = ImageOps.grayscale(img.copy())
+    gray.thumbnail((900, 900))
+    arr = np.asarray(gray, dtype=np.float32)
+    dark_ys, dark_xs = np.where(arr < 150.0)
+    if len(dark_xs) < 200:
+        return 0.0
+
+    coords = np.column_stack((dark_xs, dark_ys))
+    centered = coords - coords.mean(axis=0)
+    cov = np.cov(centered, rowvar=False)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    principal = eigvecs[:, int(np.argmax(eigvals))]
+    angle_deg = float(np.degrees(np.arctan2(principal[1], principal[0])))
+
+    if angle_deg > 45.0:
+        angle_deg -= 90.0
+    elif angle_deg < -45.0:
+        angle_deg += 90.0
+
+    if abs(angle_deg) > 15.0 or eigvals[0] <= 1e-6:
+        return 0.0
+    return angle_deg
 
 
-def load_local_draft() -> pd.DataFrame | None:
-    """Load this session's previously saved draft rows if available."""
-    try:
-        if DRAFT_PATH.exists():
-            data = json.loads(DRAFT_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, list) and data:
-                return pd.DataFrame(data)
-    except Exception:
-        pass
-    return None
+def orient_and_deskew(img: Image.Image, rotation_deg: int = 0, auto_deskew: bool = True) -> Image.Image:
+    """Apply fixed 90-degree rotation and optional small-angle deskew."""
+    work = img.copy()
+    if rotation_deg in {90, 180, 270}:
+        # PIL rotate is counter-clockwise; negate for clockwise rotation selection
+        work = work.rotate(-rotation_deg, expand=True, fillcolor=(255, 255, 255))
 
+    if auto_deskew:
+        skew = estimate_skew_angle(work)
+        if abs(skew) >= 0.4:
+            work = work.rotate(skew, expand=True, fillcolor=(255, 255, 255))
 
-def clear_local_draft() -> None:
-    """Remove this session's draft checkpoint file."""
-    try:
-        if DRAFT_PATH.exists():
-            DRAFT_PATH.unlink()
-    except Exception:
-        pass
+    return work
 
 
 def image_to_jpeg_bytes(
@@ -168,9 +85,11 @@ def image_to_jpeg_bytes(
     mask_end: int = 72,
     max_dim: int = 2200,
     enhance_contrast: bool = False,
+    rotation_deg: int = 0,
+    auto_deskew: bool = True,
 ) -> bytes:
-    """Convert PIL Image to RGB, optionally mask column slice or boost contrast, and resize."""
-    work_img = img.copy()
+    """Orient, optionally enhance/mask, resize, and encode PIL Image as JPEG bytes."""
+    work_img = orient_and_deskew(img, rotation_deg=rotation_deg, auto_deskew=auto_deskew)
     if enhance_contrast:
         work_img = ImageOps.grayscale(work_img)
         work_img = ImageEnhance.Contrast(work_img).enhance(1.4)
@@ -182,14 +101,15 @@ def image_to_jpeg_bytes(
         x0 = int(w * (mask_start / 100.0))
         x1 = int(w * (mask_end / 100.0))
         draw.rectangle([x0, 0, x1, h], fill=(255, 255, 255))
+
     work_img.thumbnail((max_dim, max_dim))
     buf = io.BytesIO()
     quality = 85 if max_dim <= 1400 else 90
     work_img.save(buf, format="JPEG", quality=quality)
-    img_bytes = buf.getvalue()
+    data = buf.getvalue()
     work_img.close()
     buf.close()
-    return img_bytes
+    return data
 
 
 def iter_upload_pages(
@@ -201,16 +121,19 @@ def iter_upload_pages(
     pdf_scale: float = 2.0,
     page_limit: int = 15,
     enhance_contrast: bool = False,
-):
-    """Yield (label, jpeg_bytes) one page at a time to keep peak RAM low on multi-page PDFs."""
+    rotation_deg: int = 0,
+    auto_deskew: bool = True,
+    on_truncated_pdf=None,
+) -> Iterator[tuple[str, bytes]]:
+    """Yield (source_label, jpeg_bytes) page by page to keep peak memory bounded."""
     for f in uploaded_files:
         raw_bytes = f.getvalue()
         if f.name.lower().endswith(".pdf"):
             pdf = pdfium.PdfDocument(raw_bytes)
             total_pages = len(pdf)
             pages_to_render = min(total_pages, int(page_limit))
-            if total_pages > pages_to_render:
-                st.warning(f"{f.name} has {total_pages} pages; processing first {pages_to_render} pages.")
+            if total_pages > pages_to_render and callable(on_truncated_pdf):
+                on_truncated_pdf(f.name, total_pages, pages_to_render)
             try:
                 for page_idx in range(pages_to_render):
                     page = pdf[page_idx]
@@ -223,6 +146,8 @@ def iter_upload_pages(
                         mask_end=mask_end,
                         max_dim=max_dim,
                         enhance_contrast=enhance_contrast,
+                        rotation_deg=rotation_deg,
+                        auto_deskew=auto_deskew,
                     )
                     pil_img.close()
                     page.close()
@@ -239,18 +164,74 @@ def iter_upload_pages(
                     mask_end=mask_end,
                     max_dim=max_dim,
                     enhance_contrast=enhance_contrast,
+                    rotation_deg=rotation_deg,
+                    auto_deskew=auto_deskew,
                 )
             finally:
                 pil_img.close()
             yield f.name, jpeg_bytes
 
 
-def extract_offline_ocr(source_label: str, img_bytes: bytes) -> list[dict]:
-    """Run local offline OCR and group detected boxes into rows using adaptive height threshold."""
-    ocr = get_offline_ocr_engine()
+def _map_offline_tokens(parts: list[str], column_layout: str) -> tuple[str, str, str] | None:
+    """Map ordered horizontal tokens to (roll_no, name, marks) based on selected sheet layout."""
+    cleaned_parts = [p.strip() for p in parts if p.strip()]
+    if len(cleaned_parts) < 2:
+        return None
+
+    if column_layout == "Roll Left -> Marks Right":
+        roll_val = cleaned_parts[0]
+        last_tok = cleaned_parts[-1]
+        if re.fullmatch(r"(?i)(ab|absent|na|-|\d+(\.\d+)?)", last_tok):
+            marks_val = last_tok
+            name_val = " ".join(cleaned_parts[1:-1]).strip() if len(cleaned_parts) > 2 else ""
+        else:
+            marks_val = ""
+            name_val = " ".join(cleaned_parts[1:]).strip()
+        return roll_val, name_val, marks_val
+
+    if column_layout == "Roll Left -> Marks Mid -> Name Right":
+        roll_val = cleaned_parts[0]
+        marks_val = ""
+        marks_idx = None
+        for idx, tok in enumerate(cleaned_parts[1:], start=1):
+            if re.fullmatch(r"(?i)(ab|absent|na|-|\d+(\.\d+)?)", tok):
+                marks_val = tok
+                marks_idx = idx
+                break
+        if marks_idx is not None:
+            name_val = " ".join(cleaned_parts[marks_idx + 1 :]).strip()
+        else:
+            name_val = " ".join(cleaned_parts[1:]).strip()
+        return roll_val, name_val, marks_val
+
+    # Fallback: "Name Left -> Roll Mid -> Marks Right"
+    marks_val = ""
+    last_tok = cleaned_parts[-1]
+    if re.fullmatch(r"(?i)(ab|absent|na|-|\d+(\.\d+)?)", last_tok):
+        marks_val = last_tok
+        body = cleaned_parts[:-1]
+    else:
+        body = cleaned_parts
+
+    if len(body) >= 2:
+        roll_val = body[-1]
+        name_val = " ".join(body[:-1]).strip()
+    else:
+        roll_val = body[0]
+        name_val = ""
+    return roll_val, name_val, marks_val
+
+
+def extract_offline_ocr(
+    ocr_engine,
+    source_label: str,
+    img_bytes: bytes,
+    column_layout: str = "Roll Left -> Marks Right",
+) -> list[dict]:
+    """Run local offline OCR and group detected boxes into rows."""
     pil_img = Image.open(io.BytesIO(img_bytes))
     try:
-        result = ocr(pil_img)
+        result = ocr_engine(pil_img)
     finally:
         pil_img.close()
 
@@ -279,7 +260,6 @@ def extract_offline_ocr(source_label: str, img_bytes: bytes) -> list[dict]:
 
     median_h = float(np.median(heights)) if heights else 18.0
     y_threshold = max(10.0, median_h * 0.65)
-
     tokens.sort(key=lambda item: item[0])
 
     rows_grouped: list[list[tuple[float, float, str]]] = []
@@ -292,20 +272,10 @@ def extract_offline_ocr(source_label: str, img_bytes: bytes) -> list[dict]:
     extracted = []
     for grp in rows_grouped:
         grp.sort(key=lambda item: item[1])
-        parts = [t[2] for t in grp]
-        if len(parts) < 2:
+        mapped = _map_offline_tokens([t[2] for t in grp], column_layout=column_layout)
+        if mapped is None:
             continue
-
-        roll_val = parts[0].strip()
-        last_tok = parts[-1].strip()
-
-        # If trailing token looks like marks/grade/AB, treat it as marks; otherwise leave marks blank
-        if re.fullmatch(r"(?i)(ab|absent|na|-|\d+(\.\d+)?)", last_tok):
-            marks_val = last_tok
-            name_val = " ".join(parts[1:-1]).strip() if len(parts) > 2 else ""
-        else:
-            marks_val = ""
-            name_val = " ".join(parts[1:]).strip()
+        roll_val, name_val, marks_val = mapped
 
         if roll_val.lower() in {"s.no", "sno", "roll", "roll_no", "roll no", "id"} and marks_val.lower() in {
             "",
@@ -327,7 +297,7 @@ def extract_offline_ocr(source_label: str, img_bytes: bytes) -> list[dict]:
     return extracted
 
 
-def extract_with_gemini(source_label: str, img_bytes: bytes) -> list[dict]:
+def extract_with_gemini(client: genai.Client, source_label: str, img_bytes: bytes) -> list[dict]:
     """Extract roll_no, name, and marks from a single page image using Gemini with retry and fallback."""
     prompt = (
         "Extract every student row from this marks sheet table. "
@@ -382,269 +352,3 @@ def extract_with_gemini(source_label: str, img_bytes: bytes) -> list[dict]:
                 time.sleep(1.0 * (attempt + 1))
 
     raise RuntimeError(f"Failed to process {source_label}: {last_error}")
-
-
-def normalize_editor_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Ensure consistent columns and assign 'manual' source label to newly added rows."""
-    work = df.reset_index(drop=True).copy()
-    for col in INTERNAL_COLUMNS:
-        if col not in work.columns:
-            work[col] = "manual" if col == "source_file" else ""
-
-    work["source_file"] = (
-        work["source_file"]
-        .fillna("manual")
-        .astype(str)
-        .str.strip()
-        .replace("", "manual")
-    )
-    work["roll_no"] = work["roll_no"].fillna("").astype(str).str.strip()
-    work["name"] = work["name"].fillna("").astype(str).str.strip()
-    work["marks"] = work["marks"].fillna("").astype(str).str.strip()
-    return work[INTERNAL_COLUMNS]
-
-
-def check_errors(
-    df: pd.DataFrame,
-    min_val: float,
-    max_val: float,
-    expected_rolls: set[str] | None = None,
-) -> list[str]:
-    """Validate rows for anomalies, suspicious OCR text, range errors, and roster mismatches."""
-    work = normalize_editor_df(df)
-    marks_raw = work["marks"]
-    numeric_marks = pd.to_numeric(marks_raw, errors="coerce")
-
-    non_empty_rolls = work["roll_no"] != ""
-    dup_mask = non_empty_rolls & work.duplicated(subset=["roll_no"], keep=False)
-
-    warnings = []
-    present_rolls: set[str] = set()
-
-    for idx in range(len(work)):
-        issues = []
-        src_val = work.loc[idx, "source_file"]
-        r_val = work.loc[idx, "roll_no"]
-        n_val = work.loc[idx, "name"]
-        m_raw = marks_raw.iloc[idx]
-        m_num = numeric_marks.iloc[idx]
-
-        if r_val:
-            present_rolls.add(r_val)
-            if not re.fullmatch(r"[A-Za-z0-9._/-]{1,25}", r_val):
-                issues.append("suspicious roll_no format")
-        else:
-            issues.append("missing roll_no")
-
-        if dup_mask.iloc[idx]:
-            issues.append("duplicate roll_no")
-
-        if not n_val:
-            issues.append("missing name")
-        elif len(n_val) < 2 or re.fullmatch(r"[^A-Za-z]+", n_val):
-            issues.append("suspicious name text")
-
-        if expected_rolls and r_val and r_val not in expected_rolls:
-            issues.append("not in master roster")
-
-        if m_raw.upper() in {"AB", "ABSENT", "NA", "-"}:
-            issues.append("absent")
-        elif pd.isna(m_num):
-            issues.append("non-numeric marks")
-        elif m_num < min_val or m_num > max_val:
-            issues.append(f"marks outside {min_val}-{max_val}")
-
-        if issues:
-            warnings.append(f"Row {idx + 1} [{src_val}] (roll_no: '{r_val or '?'}'): {', '.join(issues)}")
-
-    if expected_rolls:
-        missing_from_sheet = sorted(expected_rolls - present_rolls)
-        for missing_roll in missing_from_sheet:
-            warnings.append(f"Missing roster roll_no: '{missing_roll}' not found in extracted rows")
-
-    return warnings
-
-
-def build_excel_bytes(df: pd.DataFrame) -> bytes | None:
-    """Build an .xlsx workbook in memory if openpyxl is installed."""
-    try:
-        out = io.BytesIO()
-        with pd.ExcelWriter(out, engine="openpyxl") as writer:
-            df.to_excel(writer, index=False, sheet_name="Marks")
-        return out.getvalue()
-    except Exception:
-        return None
-
-
-# --- Recover Session Draft If Available ---
-if "extracted_df" not in st.session_state:
-    saved_draft = load_local_draft()
-    if saved_draft is not None:
-        st.session_state["extracted_df"] = normalize_editor_df(saved_draft)
-
-# --- File Uploader & Streaming Extraction ---
-uploaded_files = st.file_uploader(
-    "Upload Marks Sheet Files (JPG, JPEG, PNG, PDF)",
-    type=["jpg", "jpeg", "png", "pdf"],
-    accept_multiple_files=True,
-)
-
-if uploaded_files:
-    target_max_dim = 1280 if is_offline else 2200
-    pdf_scale = 1.35 if is_offline else 2.0
-
-    files_sig = hashlib.sha256(
-        "|".join(f"{f.name}_{f.size}" for f in uploaded_files).encode("utf-8")
-    ).hexdigest()[:12]
-
-    current_config_key = (
-        f"{engine_mode}_{redact_names_for_cloud}_{mask_start_pct}_{mask_end_pct}_"
-        f"{enhance_offline_img}_{target_max_dim}_{pdf_scale}_{max_pdf_pages}_{files_sig}"
-    )
-    if st.session_state.get("last_config_key") != current_config_key:
-        st.session_state["last_config_key"] = current_config_key
-        st.session_state.pop("extracted_df", None)
-        st.session_state.pop("raw_extracted_df", None)
-
-    if show_previews:
-        with st.expander("Preview Uploaded Pages", expanded=False):
-            cols = st.columns(3)
-            for idx, (label, img_bytes) in enumerate(
-                iter_upload_pages(
-                    uploaded_files,
-                    mask_column=redact_names_for_cloud,
-                    mask_start=mask_start_pct,
-                    mask_end=mask_end_pct,
-                    max_dim=target_max_dim,
-                    pdf_scale=pdf_scale,
-                    page_limit=int(max_pdf_pages),
-                    enhance_contrast=is_offline and enhance_offline_img,
-                )
-            ):
-                cols[idx % 3].image(img_bytes, caption=label, use_container_width=True)
-
-    if st.button("Extract & Digitize Marks", type="primary") or "extracted_df" in st.session_state:
-        if "extracted_df" not in st.session_state:
-            with st.spinner(f"Streaming & extracting pages using {engine_mode}..."):
-                all_rows = []
-                errors = []
-                page_stream = iter_upload_pages(
-                    uploaded_files,
-                    mask_column=redact_names_for_cloud,
-                    mask_start=mask_start_pct,
-                    mask_end=mask_end_pct,
-                    max_dim=target_max_dim,
-                    pdf_scale=pdf_scale,
-                    page_limit=int(max_pdf_pages),
-                    enhance_contrast=is_offline and enhance_offline_img,
-                )
-
-                if is_offline:
-                    for label, fbytes in page_stream:
-                        try:
-                            all_rows.extend(extract_offline_ocr(label, fbytes))
-                        except Exception as e:
-                            errors.append(str(e))
-                else:
-                    batch: list[tuple[str, bytes]] = []
-                    for item in page_stream:
-                        batch.append(item)
-                        if len(batch) == 3:
-                            with ThreadPoolExecutor(max_workers=3) as executor:
-                                futures = [executor.submit(extract_with_gemini, lbl, bts) for lbl, bts in batch]
-                                for fut in futures:
-                                    try:
-                                        all_rows.extend(fut.result())
-                                    except Exception as e:
-                                        errors.append(str(e))
-                            batch.clear()
-
-                    if batch:
-                        with ThreadPoolExecutor(max_workers=len(batch)) as executor:
-                            futures = [executor.submit(extract_with_gemini, lbl, bts) for lbl, bts in batch]
-                            for fut in futures:
-                                try:
-                                    all_rows.extend(fut.result())
-                                except Exception as e:
-                                    errors.append(str(e))
-
-                for err in errors:
-                    st.error(err)
-
-                if all_rows:
-                    raw_df = pd.DataFrame(all_rows)[INTERNAL_COLUMNS]
-                    st.session_state["raw_extracted_df"] = raw_df.copy()
-                    st.session_state["extracted_df"] = raw_df.copy()
-                    save_local_draft(raw_df)
-
-if "extracted_df" in st.session_state and not st.session_state["extracted_df"].empty:
-    st.subheader("Verify & Edit Extracted Data")
-
-    col_reset, col_clear = st.columns([1, 1])
-    with col_reset:
-        if st.button("Reset Manual Edits"):
-            if "raw_extracted_df" in st.session_state:
-                st.session_state["extracted_df"] = st.session_state["raw_extracted_df"].copy()
-                st.session_state.pop("marks_editor", None)
-                save_local_draft(st.session_state["extracted_df"])
-                st.rerun()
-    with col_clear:
-        if st.button("Clear Saved Draft"):
-            clear_local_draft()
-            st.session_state.pop("extracted_df", None)
-            st.session_state.pop("raw_extracted_df", None)
-            st.session_state.pop("marks_editor", None)
-            st.rerun()
-
-    base_df = normalize_editor_df(st.session_state["extracted_df"])
-
-    edited_full_df = st.data_editor(
-        base_df,
-        num_rows="dynamic",
-        use_container_width=True,
-        column_order=OUTPUT_COLUMNS,
-        key="marks_editor",
-    )
-
-    synced_df = normalize_editor_df(edited_full_df)
-    st.session_state["extracted_df"] = synced_df.copy()
-    save_local_draft(synced_df)
-
-    row_warnings = check_errors(
-        synced_df,
-        min_marks,
-        max_marks,
-        expected_rolls=roster_rolls if roster_rolls else None,
-    )
-
-    c1, c2 = st.columns(2)
-    c1.metric("Total Rows Extracted", len(synced_df))
-    c2.metric("Validation Flags", len(row_warnings))
-
-    if row_warnings:
-        with st.expander("Validation Warnings (Live)", expanded=True):
-            for w in row_warnings:
-                st.write(f"- {w}")
-
-    export_df = synced_df[OUTPUT_COLUMNS].copy()
-    csv_data = export_df.to_csv(index=False).encode("utf-8")
-
-    dl_col1, dl_col2 = st.columns(2)
-    with dl_col1:
-        st.download_button(
-            label="Download Final CSV",
-            data=csv_data,
-            file_name="digitized_marks.csv",
-            mime="text/csv",
-            type="primary",
-        )
-
-    xlsx_bytes = build_excel_bytes(export_df)
-    if xlsx_bytes is not None:
-        with dl_col2:
-            st.download_button(
-                label="Download Final Excel (.xlsx)",
-                data=xlsx_bytes,
-                file_name="digitized_marks.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            )

@@ -4,6 +4,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pandas as pd
 import pypdfium2 as pdfium
@@ -16,6 +17,8 @@ from rapidocr import RapidOCR
 st.set_page_config(page_title="Lab & Quiz Marks Sheet Digitizer", layout="wide")
 st.title("Lab & Quiz Marks Sheet Digitizer")
 st.caption("Digitize marks sheets locally with fast offline OCR or via Gemini Vision, validate rows, and export CSV.")
+
+DRAFT_PATH = Path(".marks_digitizer_draft.json")
 
 # --- Sidebar Settings ---
 st.sidebar.header("Engine & Privacy Settings")
@@ -48,6 +51,20 @@ if not is_offline:
 
     client = genai.Client(api_key=api_key)
 
+st.sidebar.header("Multi-Page & Memory Limits")
+max_pdf_pages = st.sidebar.number_input(
+    "Max Pages per PDF",
+    min_value=1,
+    max_value=100,
+    value=15,
+    help="Caps rendered PDF pages to prevent high RAM usage on large scanned PDFs.",
+)
+show_previews = st.sidebar.checkbox(
+    "Render page previews in UI",
+    value=False,
+    help="Keep off for large multi-page batches to save browser and server memory.",
+)
+
 st.sidebar.header("Validation Settings")
 max_marks = st.sidebar.number_input("Maximum Marks", min_value=1, max_value=1000, value=100)
 min_marks = st.sidebar.number_input("Minimum Marks", min_value=0, max_value=100, value=0)
@@ -57,7 +74,10 @@ roster_rolls: set[str] = set()
 if roster_file is not None:
     try:
         roster_df = pd.read_csv(roster_file)
-        roll_col = next((c for c in roster_df.columns if c.strip().lower() in {"roll_no", "roll", "reg_no", "id"}), None)
+        roll_col = next(
+            (c for c in roster_df.columns if c.strip().lower() in {"roll_no", "roll", "reg_no", "id"}),
+            None,
+        )
         if roll_col:
             roster_rolls = {
                 str(v).strip()
@@ -83,6 +103,36 @@ def get_offline_ocr_engine() -> RapidOCR:
     return RapidOCR()
 
 
+def save_local_draft(df: pd.DataFrame) -> None:
+    """Persist working table rows to a local JSON checkpoint so refreshes can recover."""
+    try:
+        payload = df[INTERNAL_COLUMNS].to_dict(orient="records")
+        DRAFT_PATH.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def load_local_draft() -> pd.DataFrame | None:
+    """Load previously saved local draft rows if available."""
+    try:
+        if DRAFT_PATH.exists():
+            data = json.loads(DRAFT_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, list) and data:
+                return pd.DataFrame(data)
+    except Exception:
+        pass
+    return None
+
+
+def clear_local_draft() -> None:
+    """Remove local draft checkpoint file."""
+    try:
+        if DRAFT_PATH.exists():
+            DRAFT_PATH.unlink()
+    except Exception:
+        pass
+
+
 def image_to_jpeg_bytes(img: Image.Image, mask_name_column: bool = False, max_dim: int = 2200) -> bytes:
     """Convert PIL Image to RGB, optionally mask middle column, and resize within max_dim."""
     work_img = img.copy()
@@ -96,41 +146,60 @@ def image_to_jpeg_bytes(img: Image.Image, mask_name_column: bool = False, max_di
     buf = io.BytesIO()
     quality = 85 if max_dim <= 1400 else 90
     work_img.save(buf, format="JPEG", quality=quality)
-    return buf.getvalue()
+    img_bytes = buf.getvalue()
+    work_img.close()
+    buf.close()
+    return img_bytes
 
 
-def prepare_upload_items(
+def iter_upload_pages(
     uploaded_files,
     mask_name_column: bool = False,
     max_dim: int = 2200,
     pdf_scale: float = 2.0,
-) -> list[tuple[str, bytes]]:
-    """Convert uploaded images and multi-page PDFs into (label, jpeg_bytes) pairs."""
-    prepared = []
+    page_limit: int = 15,
+):
+    """Yield (label, jpeg_bytes) one page at a time to keep peak RAM low on multi-page PDFs."""
     for f in uploaded_files:
         raw_bytes = f.getvalue()
         if f.name.lower().endswith(".pdf"):
             pdf = pdfium.PdfDocument(raw_bytes)
-            for page_idx in range(len(pdf)):
-                page = pdf[page_idx]
-                pil_img = page.render(scale=pdf_scale).to_pil()
-                label = f"{f.name} (p.{page_idx + 1})"
-                prepared.append(
-                    (label, image_to_jpeg_bytes(pil_img, mask_name_column=mask_name_column, max_dim=max_dim))
-                )
+            total_pages = len(pdf)
+            pages_to_render = min(total_pages, int(page_limit))
+            if total_pages > pages_to_render:
+                st.warning(f"{f.name} has {total_pages} pages; processing first {pages_to_render} pages.")
+            try:
+                for page_idx in range(pages_to_render):
+                    page = pdf[page_idx]
+                    pil_img = page.render(scale=pdf_scale).to_pil()
+                    label = f"{f.name} (p.{page_idx + 1})"
+                    jpeg_bytes = image_to_jpeg_bytes(
+                        pil_img, mask_name_column=mask_name_column, max_dim=max_dim
+                    )
+                    pil_img.close()
+                    page.close()
+                    yield label, jpeg_bytes
+            finally:
+                pdf.close()
         else:
             pil_img = Image.open(io.BytesIO(raw_bytes))
-            prepared.append(
-                (f.name, image_to_jpeg_bytes(pil_img, mask_name_column=mask_name_column, max_dim=max_dim))
-            )
-    return prepared
+            try:
+                jpeg_bytes = image_to_jpeg_bytes(
+                    pil_img, mask_name_column=mask_name_column, max_dim=max_dim
+                )
+            finally:
+                pil_img.close()
+            yield f.name, jpeg_bytes
 
 
 def extract_offline_ocr(source_label: str, img_bytes: bytes) -> list[dict]:
     """Run local offline OCR and group detected boxes into horizontal table rows."""
     ocr = get_offline_ocr_engine()
     pil_img = Image.open(io.BytesIO(img_bytes))
-    result = ocr(pil_img)
+    try:
+        result = ocr(pil_img)
+    finally:
+        pil_img.close()
 
     raw_items = getattr(result, "boxes", None)
     texts = getattr(result, "txts", None)
@@ -271,7 +340,7 @@ def check_errors(
     max_val: float,
     expected_rolls: set[str] | None = None,
 ) -> list[str]:
-    """Validate rows for duplicate roll numbers, missing names, out-of-range marks, and roster mismatches."""
+    """Validate rows for anomalies, suspicious OCR text, range errors, and roster mismatches."""
     work = normalize_editor_df(df)
     marks_raw = work["marks"]
     numeric_marks = pd.to_numeric(marks_raw, errors="coerce")
@@ -292,13 +361,19 @@ def check_errors(
 
         if r_val:
             present_rolls.add(r_val)
+            if not re.fullmatch(r"[A-Za-z0-9._/-]{1,25}", r_val):
+                issues.append("suspicious roll_no format")
         else:
             issues.append("missing roll_no")
 
         if dup_mask.iloc[idx]:
             issues.append("duplicate roll_no")
+
         if not n_val:
             issues.append("missing name")
+        elif len(n_val) < 2 or re.fullmatch(r"[^A-Za-z]+", n_val):
+            issues.append("suspicious name text")
+
         if expected_rolls and r_val and r_val not in expected_rolls:
             issues.append("not in master roster")
 
@@ -320,7 +395,13 @@ def check_errors(
     return warnings
 
 
-# --- File Uploader & Session State ---
+# --- Recover Local Draft If Available ---
+if "extracted_df" not in st.session_state:
+    saved_draft = load_local_draft()
+    if saved_draft is not None:
+        st.session_state["extracted_df"] = normalize_editor_df(saved_draft)
+
+# --- File Uploader & Streaming Extraction ---
 uploaded_files = st.file_uploader(
     "Upload Marks Sheet Files (JPG, JPEG, PNG, PDF)",
     type=["jpg", "jpeg", "png", "pdf"],
@@ -332,53 +413,70 @@ if uploaded_files:
     pdf_scale = 1.35 if is_offline else 2.0
 
     current_config_key = (
-        f"{engine_mode}_{redact_names_for_cloud}_{target_max_dim}_{pdf_scale}_"
+        f"{engine_mode}_{redact_names_for_cloud}_{target_max_dim}_{pdf_scale}_{max_pdf_pages}_"
         + "|".join(f"{f.name}_{f.size}" for f in uploaded_files)
     )
     if st.session_state.get("last_config_key") != current_config_key:
         st.session_state["last_config_key"] = current_config_key
         st.session_state.pop("extracted_df", None)
         st.session_state.pop("raw_extracted_df", None)
-        st.session_state.pop("prepared_pages", None)
 
-    if "prepared_pages" not in st.session_state:
-        st.session_state["prepared_pages"] = prepare_upload_items(
-            uploaded_files,
-            mask_name_column=redact_names_for_cloud,
-            max_dim=target_max_dim,
-            pdf_scale=pdf_scale,
-        )
-
-    prepared_pages = st.session_state["prepared_pages"]
-
-    with st.expander(f"Preview Uploaded Pages ({len(prepared_pages)})", expanded=False):
-        cols = st.columns(min(len(prepared_pages), 3))
-        for i, (label, img_bytes) in enumerate(prepared_pages):
-            cols[i % 3].image(img_bytes, caption=label, use_container_width=True)
+    if show_previews:
+        with st.expander("Preview Uploaded Pages", expanded=False):
+            cols = st.columns(3)
+            for idx, (label, img_bytes) in enumerate(
+                iter_upload_pages(
+                    uploaded_files,
+                    mask_name_column=redact_names_for_cloud,
+                    max_dim=target_max_dim,
+                    pdf_scale=pdf_scale,
+                    page_limit=int(max_pdf_pages),
+                )
+            ):
+                cols[idx % 3].image(img_bytes, caption=label, use_container_width=True)
 
     if st.button("Extract & Digitize Marks", type="primary") or "extracted_df" in st.session_state:
         if "extracted_df" not in st.session_state:
-            with st.spinner(f"Extracting data from {len(prepared_pages)} page(s) using {engine_mode}..."):
+            with st.spinner(f"Streaming & extracting pages using {engine_mode}..."):
                 all_rows = []
                 errors = []
+                page_stream = iter_upload_pages(
+                    uploaded_files,
+                    mask_name_column=redact_names_for_cloud,
+                    max_dim=target_max_dim,
+                    pdf_scale=pdf_scale,
+                    page_limit=int(max_pdf_pages),
+                )
 
                 if is_offline:
-                    for label, fbytes in prepared_pages:
+                    for label, fbytes in page_stream:
                         try:
                             all_rows.extend(extract_offline_ocr(label, fbytes))
                         except Exception as e:
                             errors.append(str(e))
                 else:
-                    with ThreadPoolExecutor(max_workers=min(3, len(prepared_pages))) as executor:
-                        futures = [
-                            executor.submit(extract_with_gemini, label, fbytes)
-                            for label, fbytes in prepared_pages
-                        ]
-                        for fut in futures:
-                            try:
-                                all_rows.extend(fut.result())
-                            except Exception as e:
-                                errors.append(str(e))
+                    # Process in bounded micro-batches of 3 pages so RAM stays low on large PDFs
+                    batch: list[tuple[str, bytes]] = []
+                    for item in page_stream:
+                        batch.append(item)
+                        if len(batch) == 3:
+                            with ThreadPoolExecutor(max_workers=3) as executor:
+                                futures = [executor.submit(extract_with_gemini, lbl, bts) for lbl, bts in batch]
+                                for fut in futures:
+                                    try:
+                                        all_rows.extend(fut.result())
+                                    except Exception as e:
+                                        errors.append(str(e))
+                            batch.clear()
+
+                    if batch:
+                        with ThreadPoolExecutor(max_workers=len(batch)) as executor:
+                            futures = [executor.submit(extract_with_gemini, lbl, bts) for lbl, bts in batch]
+                            for fut in futures:
+                                try:
+                                    all_rows.extend(fut.result())
+                                except Exception as e:
+                                    errors.append(str(e))
 
                 for err in errors:
                     st.error(err)
@@ -387,52 +485,64 @@ if uploaded_files:
                     raw_df = pd.DataFrame(all_rows)[INTERNAL_COLUMNS]
                     st.session_state["raw_extracted_df"] = raw_df.copy()
                     st.session_state["extracted_df"] = raw_df.copy()
+                    save_local_draft(raw_df)
 
-        if "extracted_df" in st.session_state and not st.session_state["extracted_df"].empty:
-            st.subheader("Verify & Edit Extracted Data")
+if "extracted_df" in st.session_state and not st.session_state["extracted_df"].empty:
+    st.subheader("Verify & Edit Extracted Data")
 
-            if st.button("Reset Manual Edits to Original Extraction"):
-                if "raw_extracted_df" in st.session_state:
-                    st.session_state["extracted_df"] = st.session_state["raw_extracted_df"].copy()
-                    st.session_state.pop("marks_editor", None)
-                    st.rerun()
+    col_reset, col_clear = st.columns([1, 1])
+    with col_reset:
+        if st.button("Reset Manual Edits"):
+            if "raw_extracted_df" in st.session_state:
+                st.session_state["extracted_df"] = st.session_state["raw_extracted_df"].copy()
+                st.session_state.pop("marks_editor", None)
+                save_local_draft(st.session_state["extracted_df"])
+                st.rerun()
+    with col_clear:
+        if st.button("Clear Saved Draft"):
+            clear_local_draft()
+            st.session_state.pop("extracted_df", None)
+            st.session_state.pop("raw_extracted_df", None)
+            st.session_state.pop("marks_editor", None)
+            st.rerun()
 
-            base_df = normalize_editor_df(st.session_state["extracted_df"])
+    base_df = normalize_editor_df(st.session_state["extracted_df"])
 
-            edited_full_df = st.data_editor(
-                base_df,
-                num_rows="dynamic",
-                use_container_width=True,
-                column_order=OUTPUT_COLUMNS,
-                key="marks_editor",
-            )
+    edited_full_df = st.data_editor(
+        base_df,
+        num_rows="dynamic",
+        use_container_width=True,
+        column_order=OUTPUT_COLUMNS,
+        key="marks_editor",
+    )
 
-            synced_df = normalize_editor_df(edited_full_df)
-            st.session_state["extracted_df"] = synced_df.copy()
+    synced_df = normalize_editor_df(edited_full_df)
+    st.session_state["extracted_df"] = synced_df.copy()
+    save_local_draft(synced_df)
 
-            row_warnings = check_errors(
-                synced_df,
-                min_marks,
-                max_marks,
-                expected_rolls=roster_rolls if roster_rolls else None,
-            )
+    row_warnings = check_errors(
+        synced_df,
+        min_marks,
+        max_marks,
+        expected_rolls=roster_rolls if roster_rolls else None,
+    )
 
-            c1, c2 = st.columns(2)
-            c1.metric("Total Rows Extracted", len(synced_df))
-            c2.metric("Validation Flags", len(row_warnings))
+    c1, c2 = st.columns(2)
+    c1.metric("Total Rows Extracted", len(synced_df))
+    c2.metric("Validation Flags", len(row_warnings))
 
-            if row_warnings:
-                with st.expander("Validation Warnings (Live)", expanded=True):
-                    for w in row_warnings:
-                        st.write(f"- {w}")
+    if row_warnings:
+        with st.expander("Validation Warnings (Live)", expanded=True):
+            for w in row_warnings:
+                st.write(f"- {w}")
 
-            export_df = synced_df[OUTPUT_COLUMNS].copy()
-            csv_data = export_df.to_csv(index=False).encode("utf-8")
+    export_df = synced_df[OUTPUT_COLUMNS].copy()
+    csv_data = export_df.to_csv(index=False).encode("utf-8")
 
-            st.download_button(
-                label="Download Final CSV",
-                data=csv_data,
-                file_name="digitized_marks.csv",
-                mime="text/csv",
-                type="primary",
-            )
+    st.download_button(
+        label="Download Final CSV",
+        data=csv_data,
+        file_name="digitized_marks.csv",
+        mime="text/csv",
+        type="primary",
+    )

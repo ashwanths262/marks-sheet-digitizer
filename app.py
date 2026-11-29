@@ -35,6 +35,120 @@ DRAFTS_DIR = Path(".marks_drafts")
 DRAFTS_DIR.mkdir(exist_ok=True)
 
 
+def inject_animated_background() -> None:
+    """Inject a clean gradient backdrop and a subtle animated background graphic behind the app."""
+    st.markdown(
+        """
+        <style>
+        .stApp {
+            background: linear-gradient(135deg, #f8fafc 0%, #eef2ff 50%, #f0f9ff 100%);
+        }
+
+        [data-testid="stHeader"] {
+            background: rgba(248, 250, 252, 0.75);
+            backdrop-filter: blur(8px);
+        }
+
+        .main .block-container {
+            position: relative;
+            z-index: 1;
+            background: rgba(255, 255, 255, 0.82);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            border-radius: 16px;
+            padding-top: 2rem;
+            padding-bottom: 2.5rem;
+            box-shadow: 0 12px 32px rgba(15, 23, 42, 0.05);
+        }
+
+        .bg-anim-layer {
+            position: fixed;
+            inset: 0;
+            pointer-events: none;
+            z-index: 0;
+            overflow: hidden;
+        }
+
+        .bg-orb {
+            position: absolute;
+            border-radius: 9999px;
+            filter: blur(55px);
+            opacity: 0.45;
+            animation: floatOrb 14s ease-in-out infinite alternate;
+        }
+
+        .bg-orb-one {
+            width: 340px;
+            height: 340px;
+            top: -80px;
+            right: -60px;
+            background: radial-gradient(circle, #93c5fd 0%, #c7d2fe 70%, transparent 100%);
+        }
+
+        .bg-orb-two {
+            width: 280px;
+            height: 280px;
+            bottom: -70px;
+            left: 12%;
+            background: radial-gradient(circle, #bae6fd 0%, #ddd6fe 70%, transparent 100%);
+            animation-duration: 18s;
+            animation-direction: alternate-reverse;
+        }
+
+        .bg-mini-graphic {
+            position: fixed;
+            right: 28px;
+            bottom: 24px;
+            width: 112px;
+            height: 112px;
+            pointer-events: none;
+            z-index: 0;
+            opacity: 0.55;
+            animation: gentleBob 6s ease-in-out infinite;
+        }
+
+        @keyframes floatOrb {
+            0% {
+                transform: translate(0px, 0px) scale(1);
+            }
+            100% {
+                transform: translate(-28px, 24px) scale(1.08);
+            }
+        }
+
+        @keyframes gentleBob {
+            0%, 100% {
+                transform: translateY(0px) rotate(0deg);
+            }
+            50% {
+                transform: translateY(-8px) rotate(2deg);
+            }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .bg-orb, .bg-mini-graphic {
+                animation: none;
+            }
+        }
+        </style>
+
+        <div class="bg-anim-layer" aria-hidden="true">
+            <div class="bg-orb bg-orb-one"></div>
+            <div class="bg-orb bg-orb-two"></div>
+            <svg class="bg-mini-graphic" viewBox="0 0 120 120" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <rect x="18" y="16" width="84" height="88" rx="12" stroke="#6366f1" stroke-width="2.5" fill="rgba(255,255,255,0.55)"/>
+                <line x1="32" y1="40" x2="88" y2="40" stroke="#3b82f6" stroke-width="2.5" stroke-linecap="round"/>
+                <line x1="32" y1="58" x2="76" y2="58" stroke="#6366f1" stroke-width="2.5" stroke-linecap="round"/>
+                <line x1="32" y1="76" x2="64" y2="76" stroke="#8b5cf6" stroke-width="2.5" stroke-linecap="round"/>
+                <circle cx="84" cy="76" r="10" stroke="#2563eb" stroke-width="2.5" fill="rgba(191,219,254,0.45)"/>
+                <path d="M80.5 76L83 78.5L88 73.5" stroke="#1d4ed8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def is_offline_ocr_available() -> bool:
     return HAS_OFFLINE_OCR
 
@@ -448,6 +562,7 @@ def build_excel_bytes(df: pd.DataFrame) -> bytes | None:
 
 # --- App Start ---
 st.set_page_config(page_title="Lab & Quiz Marks Sheet Digitizer", layout="wide")
+inject_animated_background()
 st.title("Lab & Quiz Marks Sheet Digitizer")
 st.caption("Digitize marks sheets locally with offline OCR or via Gemini Vision, validate rows, and export CSV/Excel.")
 

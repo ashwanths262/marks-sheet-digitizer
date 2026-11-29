@@ -1,28 +1,29 @@
 # Lab & Quiz Marks Sheet Digitizer
 
 ## Overview
-The **Lab & Quiz Marks Sheet Digitizer** is an AI-powered software utility designed to automate the digitization of tabular student assessment records from scanned or photographed marks sheets. By leveraging multimodal vision-language models and live human-in-the-loop validation, the system eliminates manual data entry bottlenecks, flags anomalies, and exports clean spreadsheet-ready CSV files.
+The **Lab & Quiz Marks Sheet Digitizer** is a Streamlit web application that digitizes photographed or scanned marks sheets (images and multi-page PDFs) into validated records (`roll_no`, `name`, `marks`) with live editing, rule/roster validation, per-session draft recovery, and CSV/Excel export.
 
 **Live Demo:** [https://marks-sheet-digitizer-iuu6538vhzkaakxqrebpgi.streamlit.app](https://marks-sheet-digitizer-iuu6538vhzkaakxqrebpgi.streamlit.app)
 
 ---
 
-## Key Features
-- **Batch Image & Multi-Page PDF Support:** Accepts multiple `JPG`, `JPEG`, `PNG`, and `PDF` files in a single batch and processes pages concurrently.
-- **Multimodal Tabular Extraction:** Extracts `roll_no`, `name`, and `marks` directly from handwritten or printed sheets using Google Gemini Vision (`gemini-3.8-flash` with automatic fallback to `gemini-3.5-flash-lite`).
-- **Live Rule-Based Validation:**
-  - **Range Checks:** Flags marks below `Minimum Marks` or above `Maximum Marks`.
-  - **Duplicate Detection:** Highlights repeated roll numbers across all uploaded pages.
-  - **Completeness & Format Checks:** Flags missing roll numbers, missing names, non-numeric entries, and absent markers (`AB`, `NA`, `-`).
-  - **Source Page Traceability:** Tags every warning with the exact source filename and page number.
-- **Interactive Human-in-the-Loop Table (`st.data_editor`):** Edit cells, add missing rows, or delete false rows inline with real-time validation updates before exporting.
-- **Clean 3-Column CSV Export:** Downloads verified records (`roll_no`, `name`, `marks`) as `digitized_marks.csv`.
+## Extraction Modes
+- **Local Offline OCR (`RapidOCR` + `onnxruntime`):** Runs locally without an API key or external cloud upload. Uses optional grayscale contrast boosting, `1280px` image scaling, `1.35` PDF render scale, adaptive row height grouping, and sequential execution.
+- **Cloud Gemini Vision (`google-genai`):** Uses `gemini-3.8-flash` with fallback to `gemini-3.5-flash-lite`, up to `2200px` image scaling, bounded batch concurrency, and configurable horizontal column masking (`Mask Start %` / `Mask End %`).
 
 ---
 
-## Project Structure
-```text
-marks-sheet-digitizer/
-├── app.py              # Main Streamlit application, PDF/image preprocessing, AI extraction, live validation & CSV export
-├── requirements.txt    # Python dependencies
-└── README.md           # Project documentation
+## Key Features
+- **Batch Image & PDF Processing:** Supports `JPG`, `JPEG`, `PNG`, and multi-page `PDF` files with configurable per-PDF page caps and toggleable UI previews.
+- **Live Validation & Roster Matching:** Flags missing roll numbers or names, duplicate roll numbers, suspicious text/formats, absent markers (`AB`, `ABSENT`, `NA`, `-`), non-numeric marks, out-of-range scores, and mismatches against an optional master roster CSV.
+- **Per-Session Draft Recovery:** Saves session drafts under `.marks_drafts/` so accidental refreshes can recover working rows without colliding across sessions.
+- **Interactive Editor & Export:** Edit rows inline in `st.data_editor` and download `digitized_marks.csv` or `digitized_marks.xlsx`.
+
+---
+
+## Local Setup & Run
+```bash
+git clone [https://github.com/ashwanths262/marks-sheet-digitizer.git](https://github.com/ashwanths262/marks-sheet-digitizer.git)
+cd marks-sheet-digitizer
+python -m pip install -r requirements.txt
+python -m streamlit run app.py

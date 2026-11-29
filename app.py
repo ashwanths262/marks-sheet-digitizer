@@ -1,24 +1,33 @@
+import hashlib
 import io
 import json
 import os
 import re
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pypdfium2 as pdfium
 import streamlit as st
 from google import genai
 from google.genai import types
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageEnhance, ImageOps
 from rapidocr import RapidOCR
 
 st.set_page_config(page_title="Lab & Quiz Marks Sheet Digitizer", layout="wide")
 st.title("Lab & Quiz Marks Sheet Digitizer")
-st.caption("Digitize marks sheets locally with fast offline OCR or via Gemini Vision, validate rows, and export CSV.")
+st.caption("Digitize marks sheets locally with offline OCR or via Gemini Vision, validate rows, and export CSV/Excel.")
 
-DRAFT_PATH = Path(".marks_digitizer_draft.json")
+DRAFTS_DIR = Path(".marks_drafts")
+DRAFTS_DIR.mkdir(exist_ok=True)
+
+if "session_draft_id" not in st.session_state:
+    st.session_state["session_draft_id"] = uuid.uuid4().hex[:10]
+
+DRAFT_PATH = DRAFTS_DIR / f"draft_{st.session_state['session_draft_id']}.json"
 
 # --- Sidebar Settings ---
 st.sidebar.header("Engine & Privacy Settings")
@@ -32,15 +41,34 @@ engine_mode = st.sidebar.radio(
 
 is_offline = engine_mode.startswith("Local Offline OCR")
 redact_names_for_cloud = False
+mask_start_pct = 25
+mask_end_pct = 72
+enhance_offline_img = True
 api_key = ""
 client = None
 
-if not is_offline:
-    redact_names_for_cloud = st.sidebar.checkbox(
-        "Mask middle name column before cloud upload",
-        value=False,
-        help="Blanks out the middle name region on uploaded pages before sending to Gemini.",
+if is_offline:
+    enhance_offline_img = st.sidebar.checkbox(
+        "Boost contrast & grayscale for offline OCR",
+        value=True,
+        help="Improves text contrast on scanned/photographed sheets before CPU OCR.",
     )
+else:
+    redact_names_for_cloud = st.sidebar.checkbox(
+        "Mask column region before cloud upload",
+        value=False,
+        help="Blanks out a horizontal slice of the image before sending to Gemini.",
+    )
+    if redact_names_for_cloud:
+        mask_start_pct = st.sidebar.slider("Mask Start (% width)", min_value=0, max_value=90, value=25, step=5)
+        mask_end_pct = st.sidebar.slider(
+            "Mask End (% width)",
+            min_value=min(100, mask_start_pct + 5),
+            max_value=100,
+            value=max(min(100, mask_start_pct + 5), 72),
+            step=5,
+        )
+
     api_key = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", ""))
     if not api_key:
         api_key = st.sidebar.text_input("Enter Gemini API Key", type="password")
@@ -104,7 +132,7 @@ def get_offline_ocr_engine() -> RapidOCR:
 
 
 def save_local_draft(df: pd.DataFrame) -> None:
-    """Persist working table rows to a local JSON checkpoint so refreshes can recover."""
+    """Persist working table rows to this session's JSON checkpoint file."""
     try:
         payload = df[INTERNAL_COLUMNS].to_dict(orient="records")
         DRAFT_PATH.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -113,7 +141,7 @@ def save_local_draft(df: pd.DataFrame) -> None:
 
 
 def load_local_draft() -> pd.DataFrame | None:
-    """Load previously saved local draft rows if available."""
+    """Load this session's previously saved draft rows if available."""
     try:
         if DRAFT_PATH.exists():
             data = json.loads(DRAFT_PATH.read_text(encoding="utf-8"))
@@ -125,7 +153,7 @@ def load_local_draft() -> pd.DataFrame | None:
 
 
 def clear_local_draft() -> None:
-    """Remove local draft checkpoint file."""
+    """Remove this session's draft checkpoint file."""
     try:
         if DRAFT_PATH.exists():
             DRAFT_PATH.unlink()
@@ -133,15 +161,27 @@ def clear_local_draft() -> None:
         pass
 
 
-def image_to_jpeg_bytes(img: Image.Image, mask_name_column: bool = False, max_dim: int = 2200) -> bytes:
-    """Convert PIL Image to RGB, optionally mask middle column, and resize within max_dim."""
+def image_to_jpeg_bytes(
+    img: Image.Image,
+    mask_column: bool = False,
+    mask_start: int = 25,
+    mask_end: int = 72,
+    max_dim: int = 2200,
+    enhance_contrast: bool = False,
+) -> bytes:
+    """Convert PIL Image to RGB, optionally mask column slice or boost contrast, and resize."""
     work_img = img.copy()
+    if enhance_contrast:
+        work_img = ImageOps.grayscale(work_img)
+        work_img = ImageEnhance.Contrast(work_img).enhance(1.4)
     if work_img.mode != "RGB":
         work_img = work_img.convert("RGB")
-    if mask_name_column:
+    if mask_column and mask_end > mask_start:
         w, h = work_img.size
         draw = ImageDraw.Draw(work_img)
-        draw.rectangle([int(w * 0.25), 0, int(w * 0.72), h], fill=(255, 255, 255))
+        x0 = int(w * (mask_start / 100.0))
+        x1 = int(w * (mask_end / 100.0))
+        draw.rectangle([x0, 0, x1, h], fill=(255, 255, 255))
     work_img.thumbnail((max_dim, max_dim))
     buf = io.BytesIO()
     quality = 85 if max_dim <= 1400 else 90
@@ -154,10 +194,13 @@ def image_to_jpeg_bytes(img: Image.Image, mask_name_column: bool = False, max_di
 
 def iter_upload_pages(
     uploaded_files,
-    mask_name_column: bool = False,
+    mask_column: bool = False,
+    mask_start: int = 25,
+    mask_end: int = 72,
     max_dim: int = 2200,
     pdf_scale: float = 2.0,
     page_limit: int = 15,
+    enhance_contrast: bool = False,
 ):
     """Yield (label, jpeg_bytes) one page at a time to keep peak RAM low on multi-page PDFs."""
     for f in uploaded_files:
@@ -174,7 +217,12 @@ def iter_upload_pages(
                     pil_img = page.render(scale=pdf_scale).to_pil()
                     label = f"{f.name} (p.{page_idx + 1})"
                     jpeg_bytes = image_to_jpeg_bytes(
-                        pil_img, mask_name_column=mask_name_column, max_dim=max_dim
+                        pil_img,
+                        mask_column=mask_column,
+                        mask_start=mask_start,
+                        mask_end=mask_end,
+                        max_dim=max_dim,
+                        enhance_contrast=enhance_contrast,
                     )
                     pil_img.close()
                     page.close()
@@ -185,7 +233,12 @@ def iter_upload_pages(
             pil_img = Image.open(io.BytesIO(raw_bytes))
             try:
                 jpeg_bytes = image_to_jpeg_bytes(
-                    pil_img, mask_name_column=mask_name_column, max_dim=max_dim
+                    pil_img,
+                    mask_column=mask_column,
+                    mask_start=mask_start,
+                    mask_end=mask_end,
+                    max_dim=max_dim,
+                    enhance_contrast=enhance_contrast,
                 )
             finally:
                 pil_img.close()
@@ -193,7 +246,7 @@ def iter_upload_pages(
 
 
 def extract_offline_ocr(source_label: str, img_bytes: bytes) -> list[dict]:
-    """Run local offline OCR and group detected boxes into horizontal table rows."""
+    """Run local offline OCR and group detected boxes into rows using adaptive height threshold."""
     ocr = get_offline_ocr_engine()
     pil_img = Image.open(io.BytesIO(img_bytes))
     try:
@@ -207,6 +260,7 @@ def extract_offline_ocr(source_label: str, img_bytes: bytes) -> list[dict]:
         return []
 
     tokens = []
+    heights = []
     for box, text in zip(raw_items, texts):
         cleaned = str(text).strip()
         if not cleaned or len(box) < 4:
@@ -215,12 +269,20 @@ def extract_offline_ocr(source_label: str, img_bytes: bytes) -> list[dict]:
         ys = [pt[1] for pt in box]
         cx = sum(xs) / len(xs)
         cy = sum(ys) / len(ys)
+        box_h = max(ys) - min(ys)
+        if box_h > 0:
+            heights.append(box_h)
         tokens.append((cy, cx, cleaned))
+
+    if not tokens:
+        return []
+
+    median_h = float(np.median(heights)) if heights else 18.0
+    y_threshold = max(10.0, median_h * 0.65)
 
     tokens.sort(key=lambda item: item[0])
 
     rows_grouped: list[list[tuple[float, float, str]]] = []
-    y_threshold = 18.0
     for tok in tokens:
         if not rows_grouped or abs(tok[0] - rows_grouped[-1][0][0]) > y_threshold:
             rows_grouped.append([tok])
@@ -235,10 +297,18 @@ def extract_offline_ocr(source_label: str, img_bytes: bytes) -> list[dict]:
             continue
 
         roll_val = parts[0].strip()
-        marks_val = parts[-1].strip()
-        name_val = " ".join(parts[1:-1]).strip() if len(parts) > 2 else ""
+        last_tok = parts[-1].strip()
+
+        # If trailing token looks like marks/grade/AB, treat it as marks; otherwise leave marks blank
+        if re.fullmatch(r"(?i)(ab|absent|na|-|\d+(\.\d+)?)", last_tok):
+            marks_val = last_tok
+            name_val = " ".join(parts[1:-1]).strip() if len(parts) > 2 else ""
+        else:
+            marks_val = ""
+            name_val = " ".join(parts[1:]).strip()
 
         if roll_val.lower() in {"s.no", "sno", "roll", "roll_no", "roll no", "id"} and marks_val.lower() in {
+            "",
             "marks",
             "mark",
             "score",
@@ -395,7 +465,18 @@ def check_errors(
     return warnings
 
 
-# --- Recover Local Draft If Available ---
+def build_excel_bytes(df: pd.DataFrame) -> bytes | None:
+    """Build an .xlsx workbook in memory if openpyxl is installed."""
+    try:
+        out = io.BytesIO()
+        with pd.ExcelWriter(out, engine="openpyxl") as writer:
+            df.to_excel(writer, index=False, sheet_name="Marks")
+        return out.getvalue()
+    except Exception:
+        return None
+
+
+# --- Recover Session Draft If Available ---
 if "extracted_df" not in st.session_state:
     saved_draft = load_local_draft()
     if saved_draft is not None:
@@ -412,9 +493,13 @@ if uploaded_files:
     target_max_dim = 1280 if is_offline else 2200
     pdf_scale = 1.35 if is_offline else 2.0
 
+    files_sig = hashlib.sha256(
+        "|".join(f"{f.name}_{f.size}" for f in uploaded_files).encode("utf-8")
+    ).hexdigest()[:12]
+
     current_config_key = (
-        f"{engine_mode}_{redact_names_for_cloud}_{target_max_dim}_{pdf_scale}_{max_pdf_pages}_"
-        + "|".join(f"{f.name}_{f.size}" for f in uploaded_files)
+        f"{engine_mode}_{redact_names_for_cloud}_{mask_start_pct}_{mask_end_pct}_"
+        f"{enhance_offline_img}_{target_max_dim}_{pdf_scale}_{max_pdf_pages}_{files_sig}"
     )
     if st.session_state.get("last_config_key") != current_config_key:
         st.session_state["last_config_key"] = current_config_key
@@ -427,10 +512,13 @@ if uploaded_files:
             for idx, (label, img_bytes) in enumerate(
                 iter_upload_pages(
                     uploaded_files,
-                    mask_name_column=redact_names_for_cloud,
+                    mask_column=redact_names_for_cloud,
+                    mask_start=mask_start_pct,
+                    mask_end=mask_end_pct,
                     max_dim=target_max_dim,
                     pdf_scale=pdf_scale,
                     page_limit=int(max_pdf_pages),
+                    enhance_contrast=is_offline and enhance_offline_img,
                 )
             ):
                 cols[idx % 3].image(img_bytes, caption=label, use_container_width=True)
@@ -442,10 +530,13 @@ if uploaded_files:
                 errors = []
                 page_stream = iter_upload_pages(
                     uploaded_files,
-                    mask_name_column=redact_names_for_cloud,
+                    mask_column=redact_names_for_cloud,
+                    mask_start=mask_start_pct,
+                    mask_end=mask_end_pct,
                     max_dim=target_max_dim,
                     pdf_scale=pdf_scale,
                     page_limit=int(max_pdf_pages),
+                    enhance_contrast=is_offline and enhance_offline_img,
                 )
 
                 if is_offline:
@@ -455,7 +546,6 @@ if uploaded_files:
                         except Exception as e:
                             errors.append(str(e))
                 else:
-                    # Process in bounded micro-batches of 3 pages so RAM stays low on large PDFs
                     batch: list[tuple[str, bytes]] = []
                     for item in page_stream:
                         batch.append(item)
@@ -539,10 +629,22 @@ if "extracted_df" in st.session_state and not st.session_state["extracted_df"].e
     export_df = synced_df[OUTPUT_COLUMNS].copy()
     csv_data = export_df.to_csv(index=False).encode("utf-8")
 
-    st.download_button(
-        label="Download Final CSV",
-        data=csv_data,
-        file_name="digitized_marks.csv",
-        mime="text/csv",
-        type="primary",
-    )
+    dl_col1, dl_col2 = st.columns(2)
+    with dl_col1:
+        st.download_button(
+            label="Download Final CSV",
+            data=csv_data,
+            file_name="digitized_marks.csv",
+            mime="text/csv",
+            type="primary",
+        )
+
+    xlsx_bytes = build_excel_bytes(export_df)
+    if xlsx_bytes is not None:
+        with dl_col2:
+            st.download_button(
+                label="Download Final Excel (.xlsx)",
+                data=xlsx_bytes,
+                file_name="digitized_marks.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )

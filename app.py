@@ -51,6 +51,24 @@ if not is_offline:
 st.sidebar.header("Validation Settings")
 max_marks = st.sidebar.number_input("Maximum Marks", min_value=1, max_value=1000, value=100)
 min_marks = st.sidebar.number_input("Minimum Marks", min_value=0, max_value=100, value=0)
+roster_file = st.sidebar.file_uploader("Optional Master Roster CSV (roll_no)", type=["csv"])
+
+roster_rolls: set[str] = set()
+if roster_file is not None:
+    try:
+        roster_df = pd.read_csv(roster_file)
+        roll_col = next((c for c in roster_df.columns if c.strip().lower() in {"roll_no", "roll", "reg_no", "id"}), None)
+        if roll_col:
+            roster_rolls = {
+                str(v).strip()
+                for v in roster_df[roll_col].dropna().tolist()
+                if str(v).strip()
+            }
+            st.sidebar.success(f"Loaded {len(roster_rolls)} roster roll numbers.")
+        else:
+            st.sidebar.warning("No 'roll_no' column found in roster CSV.")
+    except Exception as exc:
+        st.sidebar.error(f"Could not read roster CSV: {exc}")
 
 PRIMARY_MODEL = "gemini-3.8-flash"
 FALLBACK_MODEL = "gemini-3.5-flash-lite"
@@ -227,37 +245,62 @@ def extract_with_gemini(source_label: str, img_bytes: bytes) -> list[dict]:
     raise RuntimeError(f"Failed to process {source_label}: {last_error}")
 
 
-def check_errors(df: pd.DataFrame, min_val: float, max_val: float) -> list[str]:
-    """Validate rows for duplicate roll numbers, missing names, and out-of-range/invalid marks."""
+def normalize_editor_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Ensure consistent columns and assign 'manual' source label to newly added rows."""
     work = df.reset_index(drop=True).copy()
     for col in INTERNAL_COLUMNS:
         if col not in work.columns:
-            work[col] = ""
+            work[col] = "manual" if col == "source_file" else ""
 
-    work["source_file"] = work["source_file"].fillna("manual").astype(str).str.strip()
+    work["source_file"] = (
+        work["source_file"]
+        .fillna("manual")
+        .astype(str)
+        .str.strip()
+        .replace("", "manual")
+    )
     work["roll_no"] = work["roll_no"].fillna("").astype(str).str.strip()
     work["name"] = work["name"].fillna("").astype(str).str.strip()
-    marks_raw = work["marks"].fillna("").astype(str).str.strip()
+    work["marks"] = work["marks"].fillna("").astype(str).str.strip()
+    return work[INTERNAL_COLUMNS]
+
+
+def check_errors(
+    df: pd.DataFrame,
+    min_val: float,
+    max_val: float,
+    expected_rolls: set[str] | None = None,
+) -> list[str]:
+    """Validate rows for duplicate roll numbers, missing names, out-of-range marks, and roster mismatches."""
+    work = normalize_editor_df(df)
+    marks_raw = work["marks"]
     numeric_marks = pd.to_numeric(marks_raw, errors="coerce")
 
     non_empty_rolls = work["roll_no"] != ""
     dup_mask = non_empty_rolls & work.duplicated(subset=["roll_no"], keep=False)
 
     warnings = []
+    present_rolls: set[str] = set()
+
     for idx in range(len(work)):
         issues = []
-        src_val = work.loc[idx, "source_file"] or "manual"
+        src_val = work.loc[idx, "source_file"]
         r_val = work.loc[idx, "roll_no"]
         n_val = work.loc[idx, "name"]
         m_raw = marks_raw.iloc[idx]
         m_num = numeric_marks.iloc[idx]
 
-        if not r_val:
+        if r_val:
+            present_rolls.add(r_val)
+        else:
             issues.append("missing roll_no")
+
         if dup_mask.iloc[idx]:
             issues.append("duplicate roll_no")
         if not n_val:
             issues.append("missing name")
+        if expected_rolls and r_val and r_val not in expected_rolls:
+            issues.append("not in master roster")
 
         if m_raw.upper() in {"AB", "ABSENT", "NA", "-"}:
             issues.append("absent")
@@ -268,6 +311,11 @@ def check_errors(df: pd.DataFrame, min_val: float, max_val: float) -> list[str]:
 
         if issues:
             warnings.append(f"Row {idx + 1} [{src_val}] (roll_no: '{r_val or '?'}'): {', '.join(issues)}")
+
+    if expected_rolls:
+        missing_from_sheet = sorted(expected_rolls - present_rolls)
+        for missing_roll in missing_from_sheet:
+            warnings.append(f"Missing roster roll_no: '{missing_roll}' not found in extracted rows")
 
     return warnings
 
@@ -290,6 +338,7 @@ if uploaded_files:
     if st.session_state.get("last_config_key") != current_config_key:
         st.session_state["last_config_key"] = current_config_key
         st.session_state.pop("extracted_df", None)
+        st.session_state.pop("raw_extracted_df", None)
         st.session_state.pop("prepared_pages", None)
 
     if "prepared_pages" not in st.session_state:
@@ -335,12 +384,21 @@ if uploaded_files:
                     st.error(err)
 
                 if all_rows:
-                    st.session_state["extracted_df"] = pd.DataFrame(all_rows)[INTERNAL_COLUMNS]
+                    raw_df = pd.DataFrame(all_rows)[INTERNAL_COLUMNS]
+                    st.session_state["raw_extracted_df"] = raw_df.copy()
+                    st.session_state["extracted_df"] = raw_df.copy()
 
         if "extracted_df" in st.session_state and not st.session_state["extracted_df"].empty:
-            base_df = st.session_state["extracted_df"][INTERNAL_COLUMNS].copy()
-
             st.subheader("Verify & Edit Extracted Data")
+
+            if st.button("Reset Manual Edits to Original Extraction"):
+                if "raw_extracted_df" in st.session_state:
+                    st.session_state["extracted_df"] = st.session_state["raw_extracted_df"].copy()
+                    st.session_state.pop("marks_editor", None)
+                    st.rerun()
+
+            base_df = normalize_editor_df(st.session_state["extracted_df"])
+
             edited_full_df = st.data_editor(
                 base_df,
                 num_rows="dynamic",
@@ -349,10 +407,18 @@ if uploaded_files:
                 key="marks_editor",
             )
 
-            row_warnings = check_errors(edited_full_df, min_marks, max_marks)
+            synced_df = normalize_editor_df(edited_full_df)
+            st.session_state["extracted_df"] = synced_df.copy()
+
+            row_warnings = check_errors(
+                synced_df,
+                min_marks,
+                max_marks,
+                expected_rolls=roster_rolls if roster_rolls else None,
+            )
 
             c1, c2 = st.columns(2)
-            c1.metric("Total Rows Extracted", len(edited_full_df))
+            c1.metric("Total Rows Extracted", len(synced_df))
             c2.metric("Validation Flags", len(row_warnings))
 
             if row_warnings:
@@ -360,7 +426,7 @@ if uploaded_files:
                     for w in row_warnings:
                         st.write(f"- {w}")
 
-            export_df = edited_full_df[OUTPUT_COLUMNS].copy()
+            export_df = synced_df[OUTPUT_COLUMNS].copy()
             csv_data = export_df.to_csv(index=False).encode("utf-8")
 
             st.download_button(

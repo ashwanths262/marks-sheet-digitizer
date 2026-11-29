@@ -10,24 +10,43 @@ import pypdfium2 as pdfium
 import streamlit as st
 from google import genai
 from google.genai import types
-from PIL import Image
+from PIL import Image, ImageDraw
+from rapidocr import RapidOCR
 
 st.set_page_config(page_title="Lab & Quiz Marks Sheet Digitizer", layout="wide")
 st.title("Lab & Quiz Marks Sheet Digitizer")
-st.caption("Upload one or more handwritten/printed marks sheets (Images or PDF) to extract roll numbers, names, and marks into CSV.")
-
-# --- API Key Setup ---
-api_key = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", ""))
-if not api_key:
-    api_key = st.sidebar.text_input("Enter Gemini API Key", type="password")
-
-if not api_key:
-    st.warning("Please provide your GEMINI_API_KEY in Streamlit secrets or the sidebar to continue.")
-    st.stop()
-
-client = genai.Client(api_key=api_key)
+st.caption("Digitize marks sheets locally with offline OCR or via Gemini Vision, validate rows, and export CSV.")
 
 # --- Sidebar Settings ---
+st.sidebar.header("Engine & Privacy Settings")
+engine_mode = st.sidebar.radio(
+    "Extraction Engine",
+    options=[
+        "Local Offline OCR (Private / No API Key)",
+        "Cloud Gemini Vision (Higher Accuracy)",
+    ],
+)
+
+redact_names_for_cloud = False
+api_key = ""
+client = None
+
+if engine_mode == "Cloud Gemini Vision (Higher Accuracy)":
+    redact_names_for_cloud = st.sidebar.checkbox(
+        "Mask right/name zone before cloud upload",
+        value=False,
+        help="Blurs the middle name column before sending to Gemini if you want extra privacy.",
+    )
+    api_key = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", ""))
+    if not api_key:
+        api_key = st.sidebar.text_input("Enter Gemini API Key", type="password")
+
+    if not api_key:
+        st.warning("Please provide your GEMINI_API_KEY or switch to 'Local Offline OCR' for offline/private use.")
+        st.stop()
+
+    client = genai.Client(api_key=api_key)
+
 st.sidebar.header("Validation Settings")
 max_marks = st.sidebar.number_input("Maximum Marks", min_value=1, max_value=1000, value=100)
 min_marks = st.sidebar.number_input("Minimum Marks", min_value=0, max_value=100, value=0)
@@ -39,17 +58,28 @@ OUTPUT_COLUMNS = ["roll_no", "name", "marks"]
 INTERNAL_COLUMNS = ["source_file", "roll_no", "name", "marks"]
 
 
-def image_to_jpeg_bytes(img: Image.Image) -> bytes:
-    """Convert PIL Image to RGB and resize up to 2200px to keep dense handwriting legible."""
-    if img.mode != "RGB":
-        img = img.convert("RGB")
-    img.thumbnail((2200, 2200))
+@st.cache_resource
+def get_offline_ocr_engine() -> RapidOCR:
+    """Load local ONNX-based RapidOCR engine once per server session."""
+    return RapidOCR()
+
+
+def image_to_jpeg_bytes(img: Image.Image, mask_name_column: bool = False) -> bytes:
+    """Convert PIL Image to RGB, optionally mask middle column, and resize up to 2200px."""
+    work_img = img.copy()
+    if work_img.mode != "RGB":
+        work_img = work_img.convert("RGB")
+    if mask_name_column:
+        w, h = work_img.size
+        draw = ImageDraw.Draw(work_img)
+        draw.rectangle([int(w * 0.25), 0, int(w * 0.72), h], fill=(255, 255, 255))
+    work_img.thumbnail((2200, 2200))
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=90)
+    work_img.save(buf, format="JPEG", quality=90)
     return buf.getvalue()
 
 
-def prepare_upload_items(uploaded_files) -> list[tuple[str, bytes]]:
+def prepare_upload_items(uploaded_files, mask_name_column: bool = False) -> list[tuple[str, bytes]]:
     """Convert uploaded images and multi-page PDFs into (label, jpeg_bytes) pairs."""
     prepared = []
     for f in uploaded_files:
@@ -60,21 +90,84 @@ def prepare_upload_items(uploaded_files) -> list[tuple[str, bytes]]:
                 page = pdf[page_idx]
                 pil_img = page.render(scale=2.0).to_pil()
                 label = f"{f.name} (p.{page_idx + 1})"
-                prepared.append((label, image_to_jpeg_bytes(pil_img)))
+                prepared.append((label, image_to_jpeg_bytes(pil_img, mask_name_column=mask_name_column)))
         else:
             pil_img = Image.open(io.BytesIO(raw_bytes))
-            prepared.append((f.name, image_to_jpeg_bytes(pil_img)))
+            prepared.append((f.name, image_to_jpeg_bytes(pil_img, mask_name_column=mask_name_column)))
     return prepared
 
 
-def extract_from_single_image(source_label: str, img_bytes: bytes) -> list[dict]:
-    """Extract roll_no, name, and marks from a single page image with retry and model fallback."""
+def extract_offline_ocr(source_label: str, img_bytes: bytes) -> list[dict]:
+    """Run local offline OCR and group detected boxes into horizontal table rows."""
+    ocr = get_offline_ocr_engine()
+    pil_img = Image.open(io.BytesIO(img_bytes))
+    result = ocr(pil_img)
+
+    raw_items = getattr(result, "boxes", None)
+    texts = getattr(result, "txts", None)
+    if raw_items is None or texts is None:
+        return []
+
+    tokens = []
+    for box, text in zip(raw_items, texts):
+        cleaned = str(text).strip()
+        if not cleaned or len(box) < 4:
+            continue
+        xs = [pt[0] for pt in box]
+        ys = [pt[1] for pt in box]
+        cx = sum(xs) / len(xs)
+        cy = sum(ys) / len(ys)
+        tokens.append((cy, cx, cleaned))
+
+    tokens.sort(key=lambda item: item[0])
+
+    rows_grouped: list[list[tuple[float, float, str]]] = []
+    y_threshold = 18.0
+    for tok in tokens:
+        if not rows_grouped or abs(tok[0] - rows_grouped[-1][0][0]) > y_threshold:
+            rows_grouped.append([tok])
+        else:
+            rows_grouped[-1].append(tok)
+
+    extracted = []
+    for grp in rows_grouped:
+        grp.sort(key=lambda item: item[1])
+        parts = [t[2] for t in grp]
+        if len(parts) < 2:
+            continue
+
+        roll_val = parts[0].strip()
+        marks_val = parts[-1].strip()
+        name_val = " ".join(parts[1:-1]).strip() if len(parts) > 2 else ""
+
+        # Skip obvious table headers
+        if roll_val.lower() in {"s.no", "sno", "roll", "roll_no", "roll no", "id"} and marks_val.lower() in {
+            "marks",
+            "mark",
+            "score",
+            "grade",
+        }:
+            continue
+
+        extracted.append(
+            {
+                "source_file": source_label,
+                "roll_no": roll_val,
+                "name": name_val,
+                "marks": marks_val,
+            }
+        )
+    return extracted
+
+
+def extract_with_gemini(source_label: str, img_bytes: bytes) -> list[dict]:
+    """Extract roll_no, name, and marks from a single page image using Gemini with retry and fallback."""
     prompt = (
         "Extract every student row from this marks sheet table. "
         "Return ONLY a valid JSON array of objects with compact keys: "
         '{"r": "<roll_no or S.No>", "n": "<student_name>", "m": "<marks_or_grade>"}. '
         "Rules:\n"
-        "1. Always extract the student's full name into 'n' (if no name column exists on the sheet, set 'n' to '').\n"
+        "1. Always extract the student's full name into 'n' (if no name column exists or it is blank, set 'n' to '').\n"
         "2. Map S.No or Roll Number to 'r'.\n"
         "3. Map Marks (or Grade / AB) to 'm'.\n"
         "4. Do not skip any rows or shift rows between columns. Output pure JSON only without markdown fences."
@@ -177,14 +270,18 @@ uploaded_files = st.file_uploader(
 )
 
 if uploaded_files:
-    current_file_keys = [f"{f.name}_{f.size}" for f in uploaded_files]
-    if st.session_state.get("last_uploaded_keys") != current_file_keys:
-        st.session_state["last_uploaded_keys"] = current_file_keys
+    current_config_key = f"{engine_mode}_{redact_names_for_cloud}_" + "|".join(
+        f"{f.name}_{f.size}" for f in uploaded_files
+    )
+    if st.session_state.get("last_config_key") != current_config_key:
+        st.session_state["last_config_key"] = current_config_key
         st.session_state.pop("extracted_df", None)
         st.session_state.pop("prepared_pages", None)
 
     if "prepared_pages" not in st.session_state:
-        st.session_state["prepared_pages"] = prepare_upload_items(uploaded_files)
+        st.session_state["prepared_pages"] = prepare_upload_items(
+            uploaded_files, mask_name_column=redact_names_for_cloud
+        )
 
     prepared_pages = st.session_state["prepared_pages"]
 
@@ -195,20 +292,27 @@ if uploaded_files:
 
     if st.button("Extract & Digitize Marks", type="primary") or "extracted_df" in st.session_state:
         if "extracted_df" not in st.session_state:
-            with st.spinner(f"Extracting data from {len(prepared_pages)} page(s)..."):
+            with st.spinner(f"Extracting data from {len(prepared_pages)} page(s) using {engine_mode}..."):
                 all_rows = []
                 errors = []
 
-                with ThreadPoolExecutor(max_workers=min(3, len(prepared_pages))) as executor:
-                    futures = [
-                        executor.submit(extract_from_single_image, label, fbytes)
-                        for label, fbytes in prepared_pages
-                    ]
-                    for fut in futures:
+                if engine_mode.startswith("Local Offline OCR"):
+                    for label, fbytes in prepared_pages:
                         try:
-                            all_rows.extend(fut.result())
+                            all_rows.extend(extract_offline_ocr(label, fbytes))
                         except Exception as e:
                             errors.append(str(e))
+                else:
+                    with ThreadPoolExecutor(max_workers=min(3, len(prepared_pages))) as executor:
+                        futures = [
+                            executor.submit(extract_with_gemini, label, fbytes)
+                            for label, fbytes in prepared_pages
+                        ]
+                        for fut in futures:
+                            try:
+                                all_rows.extend(fut.result())
+                            except Exception as e:
+                                errors.append(str(e))
 
                 for err in errors:
                     st.error(err)
@@ -228,7 +332,6 @@ if uploaded_files:
                 key="marks_editor",
             )
 
-            # Re-validate live edits so warnings and metrics always reflect current table state
             row_warnings = check_errors(edited_full_df, min_marks, max_marks)
 
             c1, c2 = st.columns(2)

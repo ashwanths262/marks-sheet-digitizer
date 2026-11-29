@@ -1,7 +1,9 @@
 streamlit
 google-genai
 pandas
+numpy
 pillow
 pypdfium2
 rapidocr
 onnxruntime
+openpyxl
